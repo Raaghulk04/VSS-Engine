@@ -1,0 +1,9 @@
+NAIVE APPROACH
+
+as im typing this, im thinking of how to go about implementing the brute force method
+for find k nearest objects
+
+maintain a heap of the first k vectors based on cosine similarity between vectors
+
+
+now im done with the class, its time to see bench mark it.

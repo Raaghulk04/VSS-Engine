@@ -1,0 +1,12 @@
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.ipynb_checkpoints/
+*.swp
+*.swo
+
+# Large dataset files & binary caches
+dataset/*.txt
+dataset/*.npy
+dataset/*.json
