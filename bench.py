@@ -15,6 +15,7 @@ from dataset import Dataset
 from ground_truth import compute_ground_truth
 from harness import BenchmarkHarness
 from brute_force import BruteForceIndex
+from kd_tree import KD_tree
 
 
 def main():
@@ -113,7 +114,16 @@ def main():
     res_bf = harness.run(bf_index, name="BruteForce (Vectorized)")
     results.append(res_bf)
 
-    # Optional Method 2: Naive Sequential Heap
+    # Method 2: KD-Tree
+    print("\nBuilding and Benchmarking KD-Tree...")
+    t_kd = time.perf_counter()
+    kd_index = KD_tree(dataset.vectors, words=dataset.words, metric=args.metric)
+    kd_build_time = time.perf_counter() - t_kd
+    print(f"✓ KD-Tree index built in {kd_build_time:.2f}s")
+    res_kd = harness.run(kd_index, name="KD-Tree")
+    results.append(res_kd)
+
+    # Optional Method 3: Naive Sequential Heap
     if args.compare_heap:
         print("Benchmarking BruteForce (Naive Heap) on first 10 queries...")
         # Run on a smaller subset if user requests because 1M elements * 100 queries is very slow
