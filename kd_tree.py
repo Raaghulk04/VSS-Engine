@@ -71,7 +71,7 @@ class KD_tree:
 
         median_idx = int(sorted_indices[mid])
         split_val = float(self.target_vectors[median_idx, axis])
-
+        
         # 3. Recursively build left and right subtrees
         left_child = self.buildTree(sorted_indices[:mid])
         right_child = self.buildTree(sorted_indices[mid + 1 :])
