@@ -44,6 +44,21 @@ class LSHindex:
                 h = self._hash_vector(table_idx, vec)
                 self.tables[table_idx][h].append(i)
 
+    def _hash_vector(self, table_idx: int, vec: np.ndarray) -> int:
+        projections = self.hyperplanes[table_idx] @ vec
+        # Bit 1 if projection >= 0 else 0
+        bits = (projections >= 0).astype(int)
+
+        # convert array of bits to a single integer key
+        hash_code = 0
+        for bit in bits:
+            hash_code = (hash_code << 1) | bit
+        return hash_code
+
+
+
+
+
     def query(
             self,
             query: Union[List[float], np.ndarray], k: int = 10
