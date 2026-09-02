@@ -29,10 +29,20 @@ class LSHindex:
             self.normalized = self.vector
 
         # Generate random hyperplanes: shape (L, K, D)
-        rng = random_seed(self.random_seed)
+        rng = np.random.default_rng(self.random_seed)
+        self.hyperplanes = rng.standard_normal((self.num_tables, self.hash_size, self.dim), dtype=np.float32)
         # Each table gets K random D-dimensional unit normal vectors
         # Storage for L table: each table maps hashcode -> list of vector indices
+        self.tables: List[Dict[int, List[int]]] = [defaultdict() for _ in range(num_tables)]
         # Index all dataset vectors
+        self._indexall()
+
+    def _indexall(self) -> None:
+        for i in range(self.size):
+            vec = self.normalized[i]
+            for table_idx in range(self.num_tables):
+                h = self._hash_vector(table_idx, vec)
+                self.tables[table_idx][h].append(i)
 
     def query(
             self,
