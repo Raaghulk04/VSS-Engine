@@ -16,6 +16,7 @@ from ground_truth import compute_ground_truth
 from harness import BenchmarkHarness
 from brute_force import BruteForceIndex
 from kd_tree import KD_tree
+from LSH import LSHindex
 
 
 def main():
@@ -57,6 +58,23 @@ def main():
         "--compare-heap",
         action="store_true",
         help="Also benchmark the naive sequential heap method (slow on large datasets).",
+    )
+    parser.add_argument(
+        "--lsh-tables",
+        type=int,
+        default=10,
+        help="Number of hash tables (L) for LSH. Default: 10",
+    )
+    parser.add_argument(
+        "--lsh-hash-size",
+        type=int,
+        default=16,
+        help="Number of hyperplanes/bits (K) per hash table for LSH. Default: 16",
+    )
+    parser.add_argument(
+        "--skip-kd",
+        action="store_true",
+        help="Skip KD-Tree benchmark (very slow on high-dimensional data).",
     )
     args = parser.parse_args()
 
@@ -115,13 +133,35 @@ def main():
     results.append(res_bf)
 
     # Method 2: KD-Tree
-    print("\nBuilding and Benchmarking KD-Tree...")
-    t_kd = time.perf_counter()
-    kd_index = KD_tree(dataset.vectors, words=dataset.words, metric=args.metric)
-    kd_build_time = time.perf_counter() - t_kd
-    print(f"✓ KD-Tree index built in {kd_build_time:.2f}s")
-    res_kd = harness.run(kd_index, name="KD-Tree")
-    results.append(res_kd)
+    if not args.skip_kd:
+        print("\nBuilding and Benchmarking KD-Tree...")
+        t_kd = time.perf_counter()
+        kd_index = KD_tree(dataset.vectors, words=dataset.words, metric=args.metric)
+        kd_build_time = time.perf_counter() - t_kd
+        print(f"✓ KD-Tree index built in {kd_build_time:.2f}s")
+        res_kd = harness.run(kd_index, name="KD-Tree")
+        results.append(res_kd)
+    else:
+        print("\nSkipping KD-Tree (--skip-kd passed)...")
+
+    # Method 3: Locality-Sensitive Hashing (LSH)
+    print(
+        f"\nBuilding and Benchmarking LSH (L={args.lsh_tables}, K={args.lsh_hash_size})..."
+    )
+    t_lsh = time.perf_counter()
+    lsh_index = LSHindex(
+        dataset.vectors,
+        words=dataset.words,
+        metric=args.metric,
+        num_tables=args.lsh_tables,
+        hash_size=args.lsh_hash_size,
+    )
+    lsh_build_time = time.perf_counter() - t_lsh
+    print(f"✓ LSH index built in {lsh_build_time:.2f}s")
+    res_lsh = harness.run(
+        lsh_index, name=f"LSH (L={args.lsh_tables}, K={args.lsh_hash_size})"
+    )
+    results.append(res_lsh)
 
     # Optional Method 3: Naive Sequential Heap
     if args.compare_heap:

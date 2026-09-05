@@ -104,3 +104,100 @@ By running [`bench_2d.py`](bench_2d.py) across multiple dimensions, we observe t
    * **HNSW (Hierarchical Navigable Small World graphs):** Proximity graphs that navigate high-dimensional space without space partitioning.
    * **IVF-PQ (Inverted File Indexes + Product Quantization):** Clustering and vector compression for fast candidate pruning.
    * **SIMD-Optimized Flat Exact Search:** For sub-million vector scale where exact recall is required.
+
+---
+
+## 5. Approximate Nearest Neighbors: Locality-Sensitive Hashing (LSH / SimHash)
+
+### A. The Paradigm Shift: Trading Exact Recall for Sub-Millisecond Latency
+
+Where KD-Tree collapsed under the curse of dimensionality ($D=100$, 1,325 ms per query), **Locality-Sensitive Hashing (Random Projection / SimHash)** abandons the requirement of exact $100\%$ recall in exchange for massive sublinear speedups.
+
+At $L=10, K=16$, LSH achieves **0.23 ms median latency (2,495 QPS)** on 953k 100D vectors—**~125x faster than Vectorized Brute Force and ~5,700x faster than KD-Tree**.
+
+#### High-Dimensional Benchmark ($N = 953,315$, $D = 100$, $k = 10$, Queries = 100)
+```
+========================================================================================================
+ Vector Search Benchmark Results (k=10, queries=100)
+========================================================================================================
+ Index / Algorithm          | Recall@k  | QPS      | Mean (ms) | p50 (ms) | p95 (ms) | p99 (ms)
+--------------------------------------------------------------------------------------------------------
+ BruteForce (Vectorized)    | 100.00%   |    19.82 |     50.44 |    49.57 |    59.67 |    69.07
+ KD-Tree (Python)           | 100.00%   |     0.75 |   1325.29 |  1333.24 |  1514.39 |  1607.33
+ LSH (L=10, K=16)           |  15.70%   |  2495.27 |      0.40 |     0.23 |     0.67 |     2.46
+========================================================================================================
+```
+
+---
+
+### B. Why is Recall 15.7%? The Mathematical Derivation
+
+An immediate empirical question arises: **Why does $L=10, K=16$ produce only ~15.7% Recall@10?**
+
+#### 1. Single Hyperplane Collision Probability (Charikar's SimHash)
+For two unit vectors $u$ and $v$ with angle $\theta = \arccos(u \cdot v)$, the probability that a random hyperplane separates them equals $\frac{\theta}{\pi}$. Therefore, the probability they fall on the **same side** of a single hyperplane is:
+$$p = 1 - \frac{\theta}{\pi}$$
+
+#### 2. The $p^K$ Exponential Decay (Single Table)
+In a single hash table with $K$ hyperplanes, two vectors collide if and only if they agree on **all $K$ bits simultaneously**:
+$$P[\text{collide in 1 table}] = p^K = \left(1 - \frac{\theta}{\pi}\right)^K$$
+
+#### 3. The $L$-Table Union
+When checking $L$ independent hash tables, the probability of at least one collision is:
+$$P[\text{retrieved}] = 1 - (1 - p^K)^L$$
+
+---
+
+### C. Theory vs. Reality: Ground-Truth Empirical Distribution
+
+> [!IMPORTANT]
+> **Methodology Note:** The similarity figures below are **not illustrative assumptions**. They were computed directly from the empirical cosine similarity distribution of the top-10 ground-truth neighbors across the 100 sampled test queries on GloVe:
+
+* **Overall Ground-Truth Top-10 Similarities ($N=100$ queries, 1,000 neighbor pairs):**
+  * **Mean Cosine Similarity:** $0.6680$ ($\theta \approx 0.840\text{ rad} \approx 48.1^\circ$)
+  * **Std:** $0.1456$ | **Min:** $0.4615$ | **Max:** $1.0000$ | **Median:** $0.6183$
+* **Per-Rank Average Cosine Similarities:**
+  * Rank 1: $1.0000$ (Self-match from dataset sample)
+  * Rank 2: $0.6870$ | Rank 3: $0.6531$ | Rank 4: $0.6384$ | Rank 5: $0.6288$
+  * Rank 6: $0.6229$ | Rank 7: $0.6179$ | Rank 8: $0.6140$ | Rank 9: $0.6102$ | Rank 10: $0.6075$
+
+#### Theoretical Expected Recall vs. Measured Empirical Recall:
+By passing each individual ground-truth neighbor's exact empirical cosine similarity through Charikar's collision formula:
+$$\mathbb{E}[\text{Recall@10}] = \frac{1}{1000} \sum_{q=1}^{100} \sum_{i=1}^{10} \left[1 - \left(1 - \left(1 - \frac{\arccos(\text{sim}_{q,i})}{\pi}\right)^K\right)^L\right]$$
+
+| Parameters ($L, K$) | Theoretical Expected Recall (from Empirical Distribution) | Measured Empirical Recall | Measured p50 Latency | Measured QPS |
+| :--- | :--- | :--- | :--- | :--- |
+| **$L=10, K=16$** | **17.49%** | **15.70%** | **0.23 ms** | **2,495** |
+| **$L=20, K=14$** | **29.91%** | **21.00%** | **0.97 ms** | **921** |
+| **$L=20, K=12$** | **41.18%** | **31.00%** | **2.70 ms** | **268** |
+| **$L=30, K=10$** | **68.93%** | **59.00%** | **39.92 ms** | **27** |
+
+#### Why is measured recall slightly below the theoretical collision curve?
+1. **Top-$k$ Cutoff & False-Positive Crowding:** Theoretical collision probability measures whether a true neighbor lands in *any* queried bucket. However, when buckets are large, random non-neighbor points also collide. If more than $k$ candidates collide, true neighbors with lower similarity can get edged out of the top-$k$ returned list.
+2. **Finite Query Sample Variance:** Normal stochastic variation across random hyperplanes drawn with seed 42.
+
+---
+
+### D. Implementation Engineering: BLAS Vectorization
+
+Building and querying LSH cleanly bridges the two core lessons of this project:
+
+1. **Vectorized Indexing via BLAS:**
+   A naive Python loop over 953k vectors across 10 tables requires ~9.5 million hash computations (~42 seconds). By vectorizing table projections into a single matrix multiplication:
+   ```python
+   projections = self.normalized @ self.hyperplanes[table_idx].T  # Shape (N, K)
+   bits = (projections >= 0).astype(np.int64)
+   hash_codes = bits @ powers  # Fast bit-to-int dot product
+   ```
+   Index construction time drops from **42 seconds to 8.76 seconds** (a 4.8x speedup).
+
+2. **Candidate Pooling & Reranking:**
+   Instead of evaluating distances element-by-element in Python, candidates across all $L$ tables are deduplicated into a unique index array `cand_indices` and evaluated in a single vectorized BLAS dot product (`cand_vectors @ q`), followed by an $O(N_c + k \log k)$ `np.argpartition`.
+
+---
+
+### E. Key Takeaway: The Fundamental Dilemma of Vanilla LSH
+
+The Pareto frontier demonstrates why vanilla LSH was eventually superseded in production vector databases:
+- To push recall beyond $80\text{--}90\%$, one must either reduce $K$ (causing bucket size to explode, collapsing QPS from 2,500 down to 27) or increase $L$ to $50\text{--}100$ tables (multiplying RAM consumption by storing millions of redundant bucket pointers).
+- This strict trade-off motivates **Multi-Probe LSH** (probing adjacent Hamming buckets) and modern **Proximity Graphs (HNSW)**, which achieve $>95\%$ recall while retaining sub-millisecond latencies.
