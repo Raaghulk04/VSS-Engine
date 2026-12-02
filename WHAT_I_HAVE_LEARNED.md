@@ -201,3 +201,61 @@ Building and querying LSH cleanly bridges the two core lessons of this project:
 The Pareto frontier demonstrates why vanilla LSH was eventually superseded in production vector databases:
 - To push recall beyond $80\text{--}90\%$, one must either reduce $K$ (causing bucket size to explode, collapsing QPS from 2,500 down to 27) or increase $L$ to $50\text{--}100$ tables (multiplying RAM consumption by storing millions of redundant bucket pointers).
 - This strict trade-off motivates **Multi-Probe LSH** (probing adjacent Hamming buckets) and modern **Proximity Graphs (HNSW)**, which achieve $>95\%$ recall while retaining sub-millisecond latencies.
+
+---
+
+## 6. Hierarchical Navigable Small World (HNSW) Graphs
+
+To overcome LSH's steep recall-vs-memory trade-off, I implemented a custom **HNSW** index ([`hnsw.py`](hnsw.py)) using incremental skip-list-style layer assignment, greedy upper-layer descent, beam search (`ef_construction` / `ef_search`), and the paper's diversity-aware neighbor selection heuristic (Algorithm 4).
+
+### A. 10,000-Vector GloVe Benchmark ($N = 10,000$, $D = 100$, $k = 10$, Queries = 100)
+
+Because pure-Python incremental insertion executes $N$ sequential graph searches and neighbor-pruning steps, benchmarking [`bench.py`](bench.py) on a 10,000-vector slice of GloVe (`--max-vectors 10000 --skip-kd`) lets us compare **Vectorized Brute Force**, **LSH**, and **HNSW** head-to-head on real embeddings:
+
+```
+========================================================================================================
+ Vector Search Benchmark Results (k=10, queries=100)
+========================================================================================================
+ Index / Algorithm          | Recall@k  | QPS      | Mean (ms) | p50 (ms) | p95 (ms) | p99 (ms)
+--------------------------------------------------------------------------------------------------------
+ BruteForce (Vectorized)    | 100.00%   |  2517.18 |      0.39 |     0.10 |     1.71 |     3.07
+ LSH (L=10, K=16)           |  27.10%   |  5394.52 |      0.18 |     0.14 |     0.39 |     0.71
+ HNSW (M=16, ef=64)         |  99.90%   |   958.55 |      1.03 |     0.78 |     2.00 |     2.69
+========================================================================================================
+```
+
+* **Index Build Times:** LSH built in **0.06s**, whereas pure-Python HNSW (`M=16`, `ef_construction=100`) built in **59.25s**.
+
+### B. `ef_search` Sweep (Recall vs. Latency Trade-off)
+
+Building the same 10,000-vector GloVe graph once (`53.76s`, `max_level=2`) and varying `ef_search` at query time demonstrates how cleanly HNSW tunes throughput without rebuilding the index:
+
+```
+========================================================================================================
+ Vector Search Benchmark Results (k=10, queries=100)
+========================================================================================================
+ Index / Algorithm          | Recall@k  | QPS      | Mean (ms) | p50 (ms) | p95 (ms) | p99 (ms)
+--------------------------------------------------------------------------------------------------------
+ BruteForce (Vectorized)    | 100.00%   |  4760.60 |      0.20 |     0.06 |     0.73 |     2.04
+ LSH (L=10, K=16)           |  27.10%   | 10409.38 |      0.09 |     0.07 |     0.16 |     0.36
+ HNSW (M=16, ef_s=10)       |  99.90%   |  2870.71 |      0.34 |     0.34 |     0.60 |     0.63
+ HNSW (M=16, ef_s=16)       |  99.90%   |  2666.36 |      0.37 |     0.27 |     0.70 |     0.77
+ HNSW (M=16, ef_s=32)       |  99.90%   |  2663.49 |      0.37 |     0.36 |     0.44 |     0.65
+ HNSW (M=16, ef_s=64)       |  99.90%   |  1488.86 |      0.66 |     0.65 |     0.82 |     1.19
+ HNSW (M=16, ef_s=128)      |  99.90%   |   640.78 |      1.55 |     1.32 |     2.21 |     7.26
+========================================================================================================
+```
+
+### C. Multi-Metric Validation ($N = 2,000$, $D = 100$, Queries = 50, Synthetic Gaussian)
+
+| Metric | Build Time | Recall@10 | QPS | p50 Latency | p99 Latency |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **`cosine`** | `10.74s` | **100.00%** | `775.29` | `1.20 ms` | `2.38 ms` |
+| **`l2`** | `14.20s` | **99.60%** | `771.88` | `0.92 ms` | `4.00 ms` |
+| **`dot`** | `12.20s` | **100.00%** | `714.65` | `1.47 ms` | `2.35 ms` |
+
+### D. Key Engineering Takeaways from HNSW
+
+1. **Solving LSH's Recall Collapse:** On the exact same 10,000-vector 100D GloVe benchmark, `LSH (L=10, K=16)` reached only **27.10% Recall@10**, while `HNSW (M=16, ef_s=10)` achieved **99.90% Recall@10** at **0.34 ms** median latency (**2,870.71 QPS**). Even on dense 100D Gaussian vectors (where distances concentrate heavily), HNSW maintained **99.6%–100.0% Recall@10** across `cosine`, `l2`, and `dot`.
+2. **Profiling & Eliminating Inner-Loop NumPy Dispatch:** An initial `cProfile` run on 500 100D vectors took **7.450s**, with **6.289s (84.4%)** spent inside `_select_neighbors_heuristic` making `525,493` tiny `_distances` and `np.min` calls. Replacing those per-candidate calls with a single precomputed pairwise distance matrix (`vecs @ vecs.T` converted to Python lists) cut 2,000-vector cosine build time from **18.37s down to 10.74s** (~1.7x speedup).
+3. **Why Vectorized Brute Force Still Wins at Small $N$ in Python:** At $N = 10,000$, a single BLAS matrix-vector multiply (`0.06–0.10 ms` p50) still beats pure-Python graph traversal (`0.27–0.36 ms` p50 at `ef_s=16..32`) because Python executes a `while` loop, `heapq` operations, and fancy indexing at every graph hop. However, brute force scales linearly $O(N)$ (already reaching `11.55–50.44 ms` at $N=953,315$), whereas HNSW scales logarithmically $O(\log N)$—which is why production engines (`hnswlib`, Faiss, Qdrant) implement HNSW's insertion and traversal loops in C++/Rust with SIMD distance kernels.

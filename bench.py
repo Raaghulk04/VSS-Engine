@@ -17,6 +17,7 @@ from harness import BenchmarkHarness
 from brute_force import BruteForceIndex
 from kd_tree import KD_tree
 from LSH import LSHindex
+from hnsw import HNSWIndex
 
 
 def main():
@@ -76,6 +77,35 @@ def main():
         action="store_true",
         help="Skip KD-Tree benchmark (very slow on high-dimensional data).",
     )
+    parser.add_argument(
+        "--hnsw-m",
+        type=int,
+        default=16,
+        help="Max connections per node (M) for HNSW. Default: 16",
+    )
+    parser.add_argument(
+        "--hnsw-ef-construction",
+        type=int,
+        default=100,
+        help="Construction beam width (ef_construction) for HNSW. Default: 100",
+    )
+    parser.add_argument(
+        "--hnsw-ef-search",
+        type=int,
+        default=64,
+        help="Query beam width (ef_search) for HNSW. Default: 64",
+    )
+    parser.add_argument(
+        "--skip-hnsw",
+        action="store_true",
+        help="Skip HNSW benchmark.",
+    )
+    parser.add_argument(
+        "--max-vectors",
+        type=int,
+        default=None,
+        help="Optionally limit dataset to first N vectors for faster pure-Python HNSW builds.",
+    )
     args = parser.parse_args()
 
     dataset_path = Path(args.dataset)
@@ -96,6 +126,13 @@ def main():
         use_cache=(not args.no_cache),
     )
     load_time = time.perf_counter() - t0
+    if args.max_vectors is not None and args.max_vectors < dataset.size:
+        dataset = Dataset(
+            vectors=dataset.vectors[: args.max_vectors],
+            words=dataset.words[: args.max_vectors],
+            name=dataset.name,
+            normalize=(args.metric == "cosine"),
+        )
     print(
         f"✓ Dataset loaded: {dataset.size:,} vectors, dim={dataset.dim} in {load_time:.2f}s"
     )
@@ -162,6 +199,30 @@ def main():
         lsh_index, name=f"LSH (L={args.lsh_tables}, K={args.lsh_hash_size})"
     )
     results.append(res_lsh)
+
+    # Method 4: HNSW
+    if not args.skip_hnsw:
+        print(
+            f"\nBuilding and Benchmarking HNSW (M={args.hnsw_m}, ef_c={args.hnsw_ef_construction}, ef_s={args.hnsw_ef_search})..."
+        )
+        t_hnsw = time.perf_counter()
+        hnsw_index = HNSWIndex(
+            dataset.vectors,
+            words=dataset.words,
+            metric=args.metric,
+            M=args.hnsw_m,
+            ef_construction=args.hnsw_ef_construction,
+            ef_search=args.hnsw_ef_search,
+        )
+        hnsw_build_time = time.perf_counter() - t_hnsw
+        print(f"✓ HNSW index built in {hnsw_build_time:.2f}s")
+        res_hnsw = harness.run(
+            hnsw_index,
+            name=f"HNSW (M={args.hnsw_m}, ef={args.hnsw_ef_search})",
+        )
+        results.append(res_hnsw)
+    else:
+        print("\nSkipping HNSW (--skip-hnsw passed)...")
 
     # Optional Method 3: Naive Sequential Heap
     if args.compare_heap:
